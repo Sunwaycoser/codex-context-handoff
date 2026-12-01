@@ -290,7 +290,12 @@ class TestEffectiveThreshold(unittest.TestCase):
         self.assertEqual(lib.classify(193500, cfg), "threshold")
 
 
-class TestNotify(unittest.TestCase):
+class TestNativeNotify(unittest.TestCase):
+    """弹窗通道（native_notify / build_notify_command）的测试。
+
+    2026-12-01：此前误命名为 TestNotify，与上方同名的类重名，
+    Python 后定义覆盖前定义，导致上方 4 个 should_notify 测试从未运行。
+    """
     def test_windows_message_box_mocked(self):
         """On Windows the notification is an in-process ctypes box —
         no subprocess for security software to intercept."""
