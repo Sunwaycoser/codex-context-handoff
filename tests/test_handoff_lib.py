@@ -505,7 +505,9 @@ class TestMessageWording(unittest.TestCase):
                     lib.precompact_message(400000, self.CFG)):
             self.assertIn("当前 400,000", msg, msg)
             self.assertIn("阈值 356,250", msg, msg)
-            self.assertIn("窗口 475,000", msg, msg)
+            # 软提醒用「窗口上限 475,000」，其它消息用「窗口 475,000」
+            self.assertTrue("窗口 475,000" in msg or "窗口上限 475,000" in msg,
+                            msg)
 
     def test_no_old_misleading_phrasing(self):
         for msg in (lib.warn_message(400000, self.CFG),
@@ -513,6 +515,26 @@ class TestMessageWording(unittest.TestCase):
                     lib.precompact_message(400000, self.CFG)):
             self.assertNotIn("已达交接阈值 ~", msg, msg)
             self.assertNotIn("约 400000 tokens（阈值", msg, msg)
+
+    def test_warn_message_is_declarative_with_window_pct_first(self):
+        """2026-12-02：软提醒必须陈述式——命令式「请原样转述」会让模型
+        把整段当系统指令吞掉（实测零转述）。陈述式模型才会自然转述，
+        但占窗口比例要写在占阈值前面，避免 84% 被读成上下文占用。"""
+        msg = lib.warn_message(643744, {"threshold_ratio": 0.8,
+                                        "context_window_tokens": 960000,
+                                        "warn_ratio": 0.8})
+        self.assertIn("当前 643,744", msg)
+        self.assertIn("窗口上限 960,000", msg)
+        self.assertIn("阈值 768,000", msg)
+        self.assertIn("已用窗口的 67%", msg)
+        self.assertIn("占交接阈值 768,000 的 84%", msg)
+        # 窗口比例必须先于阈值比例出现——防止又被读成「用了 84%」
+        self.assertLess(msg.index("已用窗口的"), msg.index("占交接阈值"))
+        # 轻量转述建议（建议式，不是命令式）
+        self.assertIn("方便的话把这几个数字告诉用户", msg)
+        # 不能有命令式措辞（实测会被模型当系统指令吞掉）
+        for cmd in ("原样转述", "不要只说百分比", "Relay all three", "verbatim"):
+            self.assertNotIn(cmd, msg)
 
 
 class TestUsageFacts(unittest.TestCase):

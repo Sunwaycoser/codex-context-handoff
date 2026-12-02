@@ -1001,11 +1001,22 @@ def warn_message(tokens: int, config: dict) -> str:
     # 统一用 usage_line：当前/阈值/窗口三数各自标明身份。旧文案
     # 「上下文约 X tokens（阈值 Y 的 Z%）」把估算值和阈值挤在一起，
     # 用户核对状态栏时仍容易读成数字算错。
+    #
+    # 2026-12-02：软提醒走 stdout 注入，模型会自由转述。
+    # 教训一：旧文案把「已达阈值的 84%」放在前面，模型转述成
+    #   「上下文已接近阈值（84%）」——用户误读成占上下文 84%。
+    # 教训二：改成命令式「请原样转述三数」后，模型把整段当成系统指令
+    #   吞掉，反而一句都不转述（实测新文案部署后零转述）。
+    # 正确做法：回到陈述式（模型才会自然转述），但把**占窗口比例放在
+    # 占阈值前面**——先入为主的是 67% 而非 84%，口径不再被读错。
+    f = usage_facts(tokens, config)
+    line = (f"当前 {f['tokens']:,} / 窗口上限 {f['window']:,} tokens"
+            f"（已用窗口的 {f['pct_window']}%"
+            f"，占交接阈值 {f['threshold']:,} 的 {f['pct_threshold']}%）")
     return (
-        f"[codex-context-handoff] {usage_line(tokens, config)}"
-        f"，接近交接线。方便时说「交接 / hand off」保存进度，或继续当前工作。\n"
-        f"Context at {usage_line(tokens, config)}. Consider 'hand off' to "
-        f"save progress, or continue working."
+        f"[codex-context-handoff] {line}，接近交接线。"
+        f"方便的话把这几个数字告诉用户；"
+        f"方便时说「交接 / hand off」保存进度，或继续当前工作。"
     )
 
 
