@@ -48,6 +48,13 @@ Codex 长会话有两个真实痛点：
                    └──────────────────────────────────────────┘
 ```
 
+> **运行中检查（PostModelRequest，async）**：长时间自主运行（用户没发消息）时，
+> 每次模型请求返回后 hook 在后台检查一次 token（60 秒节流，直接用 payload 的
+> `token_usage.input_tokens`），到阈值（`hard_block: true` 时）就弹系统弹窗（软模式只记日志）。
+> **不输出 stdout、不注入模型上下文 → 不增加 token**，也不阻塞流程。
+> 之所以不用 PostToolUse：实测「最后一次回复请求」会把上下文翻倍，而那次没有工具
+> 调用，PostToolUse 一次都不触发 → 等到用户发新消息触发自动压缩时才知道超线。
+
 ## 与原生 auto-compact 的对比
 
 | | 原生 auto-compact | codex-context-handoff |
@@ -178,13 +185,20 @@ python3 tools/install_workbuddy.py --uninstall   # 卸
 ```
 标题：codex-context-handoff — 工作会话 (a1b2c3d4)
 
-当前 416,612 / 阈值 356,250 tokens（已达阈值的 117%、窗口 475,000 的 88%）
+当前 416,612 / 阈值 356,250 tokens（已达阈值的 117%、压缩线 395,833 的 105%）
 
-已达交接阈值。请说 hand off 保存进度并开新会话接手；
-点确定可继续当前工作。
+已达交接阈值。
 
-Context reached the 356,250 handoff threshold (now 416,612).
-Say 'hand off' to save progress; click OK to continue working.
+建议这样交接：
+  1. 发送「交接」或 hand off
+     生成交接文档
+  2. 新开会话，贴接手提示继续
+
+点「确定」只是关窗；回复「继续」继续。
+
+Reached the 356,250 handoff threshold (now 416,612).
+To hand off: send "hand off" (or 交接) to write the document, then start a new session with the handoff prompt.
+Click OK to dismiss; reply "continue" to keep working.
 ```
 
 三个数字各自标明身份——**早期文案只写「上下文已达 356250 tokens」，
@@ -216,6 +230,20 @@ blocking_limit`，≈100%，无预警）。所以阈值定为**窗口的 75%**�
 - WorkBuddy（192k 窗口）：153.6k 触发
 
 想更早/更晚：调 `threshold_ratio`（如 0.6 = 窗口 60%）。
+
+> **2026-12-25 补**：Codex 的自动压缩线还看模型目录里的
+> `auto_compact_token_limit`——例如 `workbuddy/deepseek-v4.1-flash` 标称窗口
+> 950K，目录却写 272K，实际 267,908 tokens 就压了。hook 现在用「最近一次实测
+> 压缩点」与「目录 auto_compact 限制」两者取最小 × 0.9 封顶；`last_compact_tokens`
+> 每次 PreCompact 覆盖写入（旧版只在更大时写，历史最大值会粘住、让封顶失效）。
+>
+> **2026-12-27 补**：弹窗/文案里的第三个数字改用「压缩线」而不是标称窗口
+> 950,000（写成"窗口 27%"会让人误以为离压缩还远；压缩线 = min(最近实测压缩点,
+> 模型目录 auto_compact_token_limit)，和阈值封顶同源）；PreCompact 会写 `post_compact`
+> 标记，30 分钟内（上限兜底）忽略阈值及 warn 级提醒——PostModelRequest（压缩摘要请求带着
+> 压缩前的大 input_tokens）和 UserPromptSubmit（rollout 里还留着旧的 token_count）
+> 两条路径都跳过，不忽略会刚压完又弹一次；直到压缩后的正常 QUIET 请求清掉标记
+> （warn 级不清）。
 
 ### 双宿主配置方法（互不影响）
 
@@ -269,7 +297,7 @@ codex-context-handoff/
 │   └── skills/codex-handoff/SKILL.md
 ├── plugins/codex-context-handoff/      # 宿主 A：Codex
 │   ├── .codex-plugin/plugin.json
-│   ├── hooks/hooks.json                # UserPromptSubmit + PreCompact
+│   ├── hooks/hooks.json                # UserPromptSubmit + PreCompact + PostModelRequest(async)
 │   ├── skills/codex-handoff/SKILL.md
 │   ├── scripts/
 │   │   ├── context_check.py            # Codex 入口（读 rollout JSONL）

@@ -208,7 +208,7 @@ def _scan_usage(text: str) -> tuple:
     return (max(recent) if recent else 0), max_total
 
 
-def estimate_tokens(path: str | None) -> tuple:
+def estimate_tokens(path: str | None, tail_bytes: int | None = None) -> tuple:
     """Estimate the CURRENT CONTEXT size (tokens) of a rollout file.
 
     Preference order:
@@ -218,6 +218,10 @@ def estimate_tokens(path: str | None) -> tuple:
       3. character heuristic (~4 chars/token ASCII, ~1/char CJK — slightly
          conservative so the threshold fires early, never late)
 
+    ``tail_bytes``: limit the read to the last N bytes instead of the
+    default 12 MB. 运行中检查（PostModelRequest，每次模型请求后都可能触发）
+    用小的 tail 把单次开销从 0.45s 压到 0.01s（实测 49MB rollout）。
+
     Returns (tokens, source).
     """
     if not path:
@@ -226,10 +230,13 @@ def estimate_tokens(path: str | None) -> tuple:
     if not p.is_file():
         return 0, "missing"
 
+    limit = _MAX_TAIL_BYTES
+    if tail_bytes and tail_bytes > 0:
+        limit = min(_MAX_TAIL_BYTES, int(tail_bytes))
     with open(p, "rb") as fh:
         size = p.stat().st_size
-        if size > _MAX_TAIL_BYTES:
-            fh.seek(-_MAX_TAIL_BYTES, os.SEEK_END)
+        if size > limit:
+            fh.seek(-limit, os.SEEK_END)
             fh.readline()  # drop a possibly truncated first line
         raw = fh.read()
     # utf-8-sig strips a BOM if some tool wrote one (harmless otherwise)
@@ -420,17 +427,23 @@ def count_handoff_writes(text: str) -> int:
     return count
 
 
-def read_rollout_tail(path: str | None) -> str:
-    """The tail text of a rollout file (same window as estimate_tokens)."""
+def read_rollout_tail(path: str | None, tail_bytes: int | None = None) -> str:
+    """The tail text of a rollout file (same window as estimate_tokens).
+
+    ``tail_bytes``: see estimate_tokens（运行中检查只读小 tail 时用）。
+    """
     if not path:
         return ""
     p = Path(os.path.expanduser(path))
     if not p.is_file():
         return ""
+    limit = _MAX_TAIL_BYTES
+    if tail_bytes and tail_bytes > 0:
+        limit = min(_MAX_TAIL_BYTES, int(tail_bytes))
     with open(p, "rb") as fh:
         size = p.stat().st_size
-        if size > _MAX_TAIL_BYTES:
-            fh.seek(-_MAX_TAIL_BYTES, os.SEEK_END)
+        if size > limit:
+            fh.seek(-limit, os.SEEK_END)
             fh.readline()
         raw = fh.read()
     return raw.decode("utf-8-sig", errors="replace")
@@ -588,8 +601,10 @@ def classify(tokens: int, config: dict, threshold_cap: int = 0) -> str:
     """按 tokens 判级。threshold_cap > 0 时把阈值压到不超过它。
 
     cap 的用途：Codex 的自动压缩并不跟随标称窗口（实测 876K 标称的
-    模型 212K 就压），宿主记录的实测压缩点 × 0.9 是比「窗口×比例」
-    更可靠的上限。cap 只压低、不抬高。
+    模型 212K 就压；2026-12-25 又见 950K 标称模型按目录里的
+    auto_compact_token_limit=272K 在 267,908 就压）。宿主记录的最近
+    实测压缩点 × 0.9 与目录 auto_compact 限制 × 0.9 取最小，比
+    「窗口×比例」更可靠。cap 只压低、不抬高。
     """
     threshold = effective_threshold(config)
     if threshold_cap > 0:
@@ -830,8 +845,9 @@ def mark_hard_paused(state: dict, session_id: str,
     rec["hard_paused_at"] = now.isoformat()
 
 
-def usage_facts(tokens: int, config: dict, threshold_cap: int = 0) -> dict:
-    """把「当前用量 / 阈值 / 窗口 / 百分比」算成一组可复用的数字。
+def usage_facts(tokens: int, config: dict, threshold_cap: int = 0,
+                compact_point: int = 0) -> dict:
+    """把「当前用量 / 阈值 / 窗口或压缩线 / 百分比」算成一组可复用的数字。
 
     存在的理由：旧弹窗把 *阈值* 写在「上下文已达 X tokens」的句子里，
     用户看到 356250 会以为那是当前用量，再对上状态栏的 417014 就成了
@@ -840,6 +856,11 @@ def usage_facts(tokens: int, config: dict, threshold_cap: int = 0) -> dict:
     threshold_cap：与 classify 同一个 cap（实测压缩点 × 0.9）。传了就
     用封顶后的阈值算百分比，避免中文行说 656,250、英文行说 190,000
     这种自相矛盾。
+
+    compact_point：宿主真实的自动压缩线（模型目录的
+    auto_compact_token_limit）。2026-12-27 反馈：弹窗写「窗口 950,000
+    的 27%」让用户以为离压缩还远——标称窗口不是压缩线，有 compact_point
+    时文案改用「压缩线 X 的 Y%」。
     """
     threshold = effective_threshold(config)
     if threshold_cap > 0:
@@ -848,23 +869,37 @@ def usage_facts(tokens: int, config: dict, threshold_cap: int = 0) -> dict:
         window = int(config.get("context_window_tokens") or 0)
     except (TypeError, ValueError):
         window = 0
+    try:
+        compact_point = int(compact_point or 0)
+    except (TypeError, ValueError, OverflowError):
+        compact_point = 0
     pct_threshold = round(100.0 * tokens / threshold) if threshold else 0
     pct_window = round(100.0 * tokens / window) if window else 0
+    pct_compact = (round(100.0 * tokens / compact_point)
+                   if compact_point > 0 else 0)
     return {
         "tokens": int(tokens),
         "threshold": int(threshold),
         "window": window,
+        "compact_point": compact_point,
         "pct_threshold": pct_threshold,
         "pct_window": pct_window,
+        "pct_compact": pct_compact,
     }
 
 
-def usage_line(tokens: int, config: dict, threshold_cap: int = 0) -> str:
-    """一行说清三个数字：当前 / 阈值 / 窗口。threshold_cap 见 usage_facts。"""
-    f = usage_facts(tokens, config, threshold_cap)
+def usage_line(tokens: int, config: dict, threshold_cap: int = 0,
+               compact_point: int = 0) -> str:
+    """一行说清三个数字：当前 / 阈值 / 压缩线（无压缩线则窗口）。
+
+    threshold_cap / compact_point 见 usage_facts。
+    """
+    f = usage_facts(tokens, config, threshold_cap, compact_point)
     line = f"当前 {f['tokens']:,} / 阈值 {f['threshold']:,} tokens"
     line += f"（已达阈值的 {f['pct_threshold']}%"
-    if f["window"]:
+    if f["compact_point"] > 0:
+        line += f"、压缩线 {f['compact_point']:,} 的 {f['pct_compact']}%"
+    elif f["window"]:
         line += f"、窗口 {f['window']:,} 的 {f['pct_window']}%"
     line += "）"
     return line
@@ -911,14 +946,19 @@ def notify_title(config: dict, session_id: str = "",
 # hard mode (relay-and-pause)
 # --------------------------------------------------------------------------
 
-def hard_pause_message(tokens: int, config: dict) -> str:
+def hard_pause_message(tokens: int, config: dict,
+                       threshold_cap: int = 0,
+                       compact_point: int = 0) -> str:
     """Injected at the threshold when hard mode is on.
 
     Kept short on purpose: field testing with a lightweight model
     (Luna) showed long injected instructions get ignored entirely.
     The guaranteed-visible channel is the modal box, not this text.
+
+    threshold_cap：与 classify 同一封顶值。2026-12-25 审核抓到：封顶生
+    效时注入文案仍打印未封顶的阈值，和弹窗/日志自相矛盾。
     """
-    f = usage_facts(tokens, config)
+    f = usage_facts(tokens, config, threshold_cap, compact_point)
     return (
         f"[codex-context-handoff] 上下文已超交接阈值：当前 {f['tokens']:,} "
         f"tokens，阈值 {f['threshold']:,} tokens。暂停当前任务，先向用户转述"
@@ -997,7 +1037,9 @@ def native_notify(title: str, body: str) -> bool:
 # --------------------------------------------------------------------------
 
 
-def warn_message(tokens: int, config: dict) -> str:
+def warn_message(tokens: int, config: dict,
+                 threshold_cap: int = 0,
+                 compact_point: int = 0) -> str:
     # 统一用 usage_line：当前/阈值/窗口三数各自标明身份。旧文案
     # 「上下文约 X tokens（阈值 Y 的 Z%）」把估算值和阈值挤在一起，
     # 用户核对状态栏时仍容易读成数字算错。
@@ -1009,10 +1051,15 @@ def warn_message(tokens: int, config: dict) -> str:
     #   吞掉，反而一句都不转述（实测新文案部署后零转述）。
     # 正确做法：回到陈述式（模型才会自然转述），但把**占窗口比例放在
     # 占阈值前面**——先入为主的是 67% 而非 84%，口径不再被读错。
-    f = usage_facts(tokens, config)
-    line = (f"当前 {f['tokens']:,} / 窗口上限 {f['window']:,} tokens"
-            f"（已用窗口的 {f['pct_window']}%"
-            f"，占交接阈值 {f['threshold']:,} 的 {f['pct_threshold']}%）")
+    f = usage_facts(tokens, config, threshold_cap, compact_point)
+    if f["compact_point"] > 0:
+        line = (f"当前 {f['tokens']:,} / 压缩线 {f['compact_point']:,} tokens"
+                f"（已达压缩线的 {f['pct_compact']}%"
+                f"，占交接阈值 {f['threshold']:,} 的 {f['pct_threshold']}%）")
+    else:
+        line = (f"当前 {f['tokens']:,} / 窗口上限 {f['window']:,} tokens"
+                f"（已用窗口的 {f['pct_window']}%"
+                f"，占交接阈值 {f['threshold']:,} 的 {f['pct_threshold']}%）")
     return (
         f"[codex-context-handoff] {line}，接近交接线。"
         f"方便的话把这几个数字告诉用户；"
@@ -1020,25 +1067,31 @@ def warn_message(tokens: int, config: dict) -> str:
     )
 
 
-def threshold_message(tokens: int, config: dict) -> str:
+def threshold_message(tokens: int, config: dict,
+                      threshold_cap: int = 0,
+                      compact_point: int = 0) -> str:
     # 2026-11-24 修：旧文案「上下文已达交接阈值 ~{tokens} >= {threshold}」
     # 把阈值写在「当前用量」的位置——用户核对状态栏时以为是统计错误。
-    # 与 hard_pause_message / 弹窗统一口径。
+    # 与 hard_pause_message / 弹窗统一口径（threshold_cap 也传下去）。
+    line = usage_line(tokens, config, threshold_cap, compact_point)
     return (
         f"[codex-context-handoff] 上下文已超交接阈值："
-        f"{usage_line(tokens, config)}。请在回答本轮前执行 "
+        f"{line}。请在回答本轮前执行 "
         f"$codex-handoff（write 模式）保存进度。\n"
-        f"Context reached the handoff threshold: {usage_line(tokens, config)}. "
+        f"Context reached the handoff threshold: {line}. "
         f"Run $codex-handoff (write mode) before answering."
     )
 
 
-def precompact_message(tokens: int, config: dict) -> str:
+def precompact_message(tokens: int, config: dict,
+                       threshold_cap: int = 0,
+                       compact_point: int = 0) -> str:
+    line = usage_line(tokens, config, threshold_cap, compact_point)
     return (
         f"[codex-context-handoff] 宿主即将自动压缩本会话"
-        f"（{usage_line(tokens, config)}）。若尚未交接，立即执行 $codex-handoff；"
+        f"（{line}）。若尚未交接，立即执行 $codex-handoff；"
         f"已无法产出高质量文档时，至少执行 $codex-handoff dump 兜底。\n"
-        f"Auto-compact imminent ({usage_line(tokens, config)}). "
+        f"Auto-compact imminent ({line}). "
         f"Run $codex-handoff now, or $codex-handoff dump as the last resort."
     )
 

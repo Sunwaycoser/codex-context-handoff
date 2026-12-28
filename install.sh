@@ -78,11 +78,15 @@ if os.path.isfile(hooks_path):
         data = {"hooks": {}}
 data.setdefault("hooks", {})
 for event, status in (("UserPromptSubmit", "checking context usage"),
-                      ("PreCompact", "saving handoff before compaction")):
-    timeout = 60 if event == "UserPromptSubmit" else 20
-    entry = {"hooks": [{"type": "command", "command": hook_cmd,
-                        "timeout": timeout,
-                        "statusMessage": "codex-context-handoff: " + status}]}
+                      ("PreCompact", "saving handoff before compaction"),
+                      ("PostModelRequest", "in-run threshold check")):
+    timeout = 20 if event == "PreCompact" else 60
+    handler = {"type": "command", "command": hook_cmd,
+               "timeout": timeout,
+               "statusMessage": "codex-context-handoff: " + status}
+    if event == "PostModelRequest":
+        handler["async"] = True
+    entry = {"hooks": [handler]}
     groups = data["hooks"].get(event, [])
     groups = [g for g in groups
               if not any("context_check" in (h.get("command") or "")
@@ -91,7 +95,7 @@ for event, status in (("UserPromptSubmit", "checking context usage"),
     data["hooks"][event] = groups
 with open(hooks_path, "w", encoding="utf-8") as fh:
     json.dump(data, fh, ensure_ascii=False, indent=2)
-print(f"    hooks      -> {hooks_path} (UserPromptSubmit + PreCompact registered)")
+print(f"    hooks      -> {hooks_path} (UserPromptSubmit + PreCompact + PostModelRequest registered)")
 PY
 
 echo

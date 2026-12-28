@@ -570,6 +570,35 @@ class TestUsageFacts(unittest.TestCase):
         msg = lib.hard_pause_message(416612, self.cfg)
         self.assertNotIn(f"已达 {356250} 交接阈值", msg)
 
+    def test_usage_line_uses_compact_line_when_available(self):
+        """12-27 反馈：弹窗写「窗口 950,000 的 27%」像离压缩还远；
+        有 compact_point（模型目录 auto_compact_token_limit）时改用压缩线。"""
+        cfg = {"threshold_ratio": 0.75, "context_window_tokens": 950000}
+        line = lib.usage_line(256745, cfg, 244800, 272000)
+        self.assertIn("当前 256,745", line)
+        self.assertIn("阈值 244,800", line)
+        self.assertIn("压缩线 272,000 的 94%", line)
+        self.assertNotIn("窗口 950,000", line)
+
+    def test_messages_show_compact_line_when_available(self):
+        cfg = {"threshold_ratio": 0.75, "context_window_tokens": 950000}
+        for fn in (lib.threshold_message, lib.warn_message,
+                   lib.precompact_message):
+            msg = fn(256745, cfg, 244800, 272000)
+            self.assertIn("压缩线 272,000", msg, fn.__name__)
+            self.assertNotIn("窗口 950,000", msg, fn.__name__)
+        warn = lib.warn_message(256745, cfg, 244800, 272000)
+        self.assertIn("已达压缩线的 94%", warn)
+
+    def test_all_injected_messages_honor_threshold_cap(self):
+        """12-25 审核 major：封顶生效时四个注入文案都要用封顶后的阈值。"""
+        cfg = {"threshold_ratio": 0.75, "context_window_tokens": 100000}
+        for fn in (lib.hard_pause_message, lib.threshold_message,
+                   lib.warn_message, lib.precompact_message):
+            msg = fn(2500, cfg, 2430)
+            self.assertIn("2,430", msg, fn.__name__)
+            self.assertNotIn("75,000", msg, fn.__name__)
+
     def test_usage_line_honors_threshold_cap(self):
         """终审抓到的文案矛盾：cap 生效时中文行用未 cap 的阈值、
         英文行用 cap 后的阈值，同一弹窗两个数字打架。usage_line

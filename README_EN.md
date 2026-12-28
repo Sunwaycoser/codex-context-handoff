@@ -22,6 +22,14 @@ committable, reusable across sessions and machines. The old session is
 archived; the new one continues from the document. Context stays small
 and fresh.
 
+> **In-run check (PostModelRequest, async)**: during a long autonomous run (no user
+> messages), a hook runs after every model request (throttled to once per 60 s,
+> using the payload's `token_usage.input_tokens`) and shows a native popup at the
+> threshold (when `hard_block: true`; soft mode only logs). It **prints nothing to
+> stdout, so it injects no context and costs no tokens** — and it never blocks the
+> turn. PostToolUse was dropped because the final reply request can double the
+> context without any tool call, so PostToolUse never fires for it.
+
 ## How it works
 
 ```
@@ -162,13 +170,21 @@ workflow); shown here verbatim, with a translation alongside.
 Title: codex-context-handoff — 工作会话 (a1b2c3d4)
        (= session name + short id from the sidebar)
 
-当前 416,612 / 阈值 356,250 tokens（已达阈值的 117%、窗口 475,000 的 88%）
+当前 416,612 / 阈值 356,250 tokens（已达阈值的 117%、压缩线 395,833 的 105%）
   → now 416,612 / threshold 356,250 tokens
-    (117% of threshold, 88% of the 475,000 window)
+    (117% of threshold, 105% of the 395,833 compaction line)
 
-已达交接阈值。请说 hand off 保存进度并开新会话接手；点确定可继续当前工作。
-  → Handoff threshold reached. Say 'hand off' to save progress and continue
-    in a new session; click OK to keep working here.
+已达交接阈值。
+
+建议这样交接：
+  1. 发送「交接」或 hand off
+     生成交接文档
+  2. 新开会话，贴接手提示继续
+
+点「确定」只是关窗；回复「继续」继续。
+  → Handoff threshold reached. To hand off: send "hand off" (or 交接) to
+    write the document, then start a new session with the handoff prompt.
+    Click OK to dismiss; reply "continue" to keep working.
 ```
 
 Each of the three numbers states its own identity. The earlier wording said
@@ -208,6 +224,25 @@ value:
 - WorkBuddy (192k window): fires at 153.6k
 
 Earlier/later: tune `threshold_ratio` (e.g. 0.6 = 60% of the window).
+
+> **2026-12-25 update**: Codex's auto-compaction also honours the model
+> catalog's `auto_compact_token_limit` — e.g. `workbuddy/deepseek-v4.1-flash`
+> advertises a 950K window but the catalog says 272K, and it compacted at
+> 267,908 tokens. The hook now caps the threshold at
+> `min(latest measured compaction point, catalog auto_compact limit) × 0.9`,
+> and `last_compact_tokens` is overwritten on every PreCompact (the old
+> "only if larger" rule let a stale maximum stick and defeat the cap).
+>
+> **2026-12-27 update**: the popup/message now shows the effective compaction
+> line instead of the nominal window (950,000) — "27% of window" reads as
+> "plenty of room left". The line is min(latest measured compaction point,
+> catalog auto_compact_token_limit), the same source as the threshold cap.
+> PreCompact also writes a `post_compact` marker; for up to 30 minutes it makes
+> both PostModelRequest (the compaction-summary request carries the
+> pre-compaction input_tokens) and UserPromptSubmit (the rollout still holds the
+> old token_count) skip threshold and warn reminders, which would otherwise pop a
+> second box right after compaction. The first normal QUIET post-compaction
+> request clears the marker (warn does not).
 
 ### Per-host configuration (independent)
 
